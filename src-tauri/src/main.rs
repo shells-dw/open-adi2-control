@@ -159,6 +159,8 @@ fn apply_config(app: AppHandle, hub: Arc<Hub>, patch: Value) -> Res<Config> {
             if let Err(e) = keys::gnome_apply(&mut new) {
                 problems.push(e);
                 new.keys.enabled = false;
+                // GNOME's own bindings back, as far as they were changed
+                keys::gnome_restore(&mut new);
             }
         } else {
             keys::gnome_restore(&mut new);
@@ -180,9 +182,10 @@ fn apply_config(app: AppHandle, hub: Arc<Hub>, patch: Value) -> Res<Config> {
         merged.autostart = new.autostart;
         merged.gnome_saved = new.gnome_saved.clone();
         *cur = merged.clone();
+        // written under the lock, as the tray's changes are: the file holds the latest state
+        merged.save();
         (before, merged)
     };
-    new.save();
     if new.tray != before.tray {
         let (a, on) = (app.clone(), new.tray);
         let _ = app.run_on_main_thread(move || {

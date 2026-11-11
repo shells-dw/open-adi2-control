@@ -102,6 +102,7 @@ pub fn serve(handle: impl Fn(Vec<String>) -> Result<String, String> + Send + 'st
         let _ = std::fs::remove_file(&path);
     }
     let listener = UnixListener::bind(&path)?;
+    SERVING.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     std::thread::Builder::new().name("commands".into()).spawn(move || {
         for conn in listener.incoming().flatten() {
@@ -125,8 +126,14 @@ pub fn serve(handle: impl Fn(Vec<String>) -> Result<String, String> + Send + 'st
     Ok(())
 }
 
+/// set once this process listens on the socket
+static SERVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Remove the socket this process listens on (not another instance's).
 pub fn remove_socket() {
-    let _ = std::fs::remove_file(socket_path());
+    if SERVING.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        let _ = std::fs::remove_file(socket_path());
+    }
 }
 
 // ---------------------------------------------------------------- system volume
@@ -194,13 +201,38 @@ pub fn exe_path() -> String {
         .unwrap_or_else(|| "open-adi2-control".into())
 }
 
-pub fn command_line(action: &str) -> String {
-    let exe = exe_path();
-    if exe.contains(' ') || exe.contains('\'') {
-        format!("\"{}\" {action}", exe.replace('"', "\\\""))
+/// A word for a command line as GNOME runs it (parsed like a shell's, without expansion).
+fn shell_word(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+,:@%".contains(c)) {
+        s.to_string()
     } else {
-        format!("{exe} {action}")
+        format!("'{}'", s.replace('\'', "'\\''"))
     }
+}
+
+pub fn command_line(action: &str) -> String {
+    format!("{} {action}", shell_word(&exe_path()))
+}
+
+/// A string as GVariant text, the form `gsettings set` parses.
+fn gv_str(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+/// The string in GVariant text as `gsettings get` prints it ('…' or "…").
+fn gv_unquote(text: &str) -> String {
+    let t = text.trim();
+    let mut chars = t.chars();
+    let Some(q) = chars.next().filter(|c| *c == '\'' || *c == '"') else { return t.to_string() };
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(chars.next()),
+            c if c == q => break,
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 const MK: &str = "org.gnome.settings-daemon.plugins.media-keys";
@@ -267,9 +299,10 @@ pub fn gnome_apply(cfg: &mut Config) -> Result<(), String> {
     }
     for (i, a) in ACTIONS.iter().enumerate() {
         let schema = format!("{CUSTOM}:{PATH_BASE}{a}/");
-        gsettings(&["set", &schema, "name", &format!("Open ADI-2 Control: {a}")]);
-        gsettings(&["set", &schema, "command", &command_line(a)]);
-        gsettings(&["set", &schema, "binding", KEYSYMS[i]]);
+        let set = |key: &str, v: &str| gsettings(&["set", &schema, key, &gv_str(v)]).ok_or_else(|| format!("can't set the key binding for {a}"));
+        set("name", &format!("Open ADI-2 Control: {a}"))?;
+        set("command", &command_line(a))?;
+        set("binding", KEYSYMS[i])?;
     }
     gsettings(&["set", MK, "custom-keybindings", &strv(&list)]).ok_or("can't add key bindings")?;
     Ok(())
@@ -321,8 +354,8 @@ pub fn gnome_refresh_commands() {
         let schema = format!("{CUSTOM}:{PATH_BASE}{a}/");
         let want = command_line(a);
         let have = gsettings(&["get", &schema, "command"]).unwrap_or_default();
-        if have.trim_matches('\'') != want {
-            gsettings(&["set", &schema, "command", &want]);
+        if gv_unquote(&have) != want {
+            gsettings(&["set", &schema, "command", &gv_str(&want)]);
         }
     }
 }
@@ -355,6 +388,19 @@ mod tests {
         let v = parse_strv("['/a/', '/b/']");
         assert_eq!(v, vec!["/a/".to_string(), "/b/".to_string()]);
         assert_eq!(strv(&v), "['/a/', '/b/']");
+    }
+
+    #[test]
+    fn quoting() {
+        assert_eq!(shell_word("/usr/bin/open-adi2-control"), "/usr/bin/open-adi2-control");
+        assert_eq!(shell_word("/home/u/My Apps/x.AppImage"), "'/home/u/My Apps/x.AppImage'");
+        assert_eq!(shell_word("/a/it's"), r"'/a/it'\''s'");
+        for s in ["plain", "/home/u/My Apps/x volume-up", r"a'b\c", "\"q\" x", "'/a/it'\\''s' mute"] {
+            assert_eq!(gv_unquote(&gv_str(s)), s);
+        }
+        // gsettings prints strings holding a single quote with double quotes
+        assert_eq!(gv_unquote(r#""it's""#), "it's");
+        assert_eq!(gv_unquote("'/usr/bin/x volume-up'"), "/usr/bin/x volume-up");
     }
 }
 

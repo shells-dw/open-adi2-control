@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 #[derive(Default)]
@@ -46,6 +46,10 @@ pub struct Hub {
     ramp_running: AtomicBool,
     /// output last turned (on the unit or in the app): what the volume keys control in "auto"
     pub last_out: Mutex<String>,
+    /// until when values read from the unit are held to the volume limits (after a setup load)
+    limit_until: Mutex<Option<Instant>>,
+    /// one `connect` at a time
+    connecting: Mutex<()>,
     pub upd: Mutex<UpdState>,
 }
 
@@ -66,6 +70,8 @@ fn now_secs() -> u64 {
 }
 
 const RAMP_TICK: Duration = Duration::from_millis(50);
+/// after a setup load from the app: how long volumes the unit reports are held to the limits
+const SETUP_LIMIT: Duration = Duration::from_secs(4);
 
 pub fn vol_key(c: &Channel) -> String {
     key(c.addr, ids::VOL)
@@ -82,6 +88,8 @@ impl Hub {
             ramps: Mutex::new(HashMap::new()),
             ramp_running: AtomicBool::new(false),
             last_out: Mutex::new("line".into()),
+            limit_until: Mutex::new(None),
+            connecting: Mutex::new(()),
             upd: Mutex::new(UpdState::default()),
         })
     }
@@ -98,6 +106,7 @@ impl Hub {
 
     /// (Re)start the connection the settings ask for.
     pub fn connect(self: &Arc<Self>) {
+        let _one = self.connecting.lock().unwrap();
         let conn = self.config().unit().clone();
         if let Some(tx) = self.backend.lock().unwrap().take() {
             let _ = tx.send(In::Stop);
@@ -155,6 +164,9 @@ impl Hub {
                     return Err(format!("no EQ preset {n}"));
                 }
                 let name = name.filter(|s| !s.trim().is_empty()).or_else(|| Some(format!("Preset {n}")));
+                // bands and Bass/Treble only: never index 20 or 27 (see protocol::preset_idx_l)
+                let l = l.into_iter().filter(|(i, _)| crate::protocol::preset_idx_l().any(|x| x == *i)).collect();
+                let r = r.into_iter().filter(|(i, _)| crate::protocol::preset_idx_r().any(|x| x == *i)).collect();
                 Command::StorePreset { n, name, l, r, dual }
             }
             Command::RenamePreset(n, _) if !(1..=20).contains(&n) => return Err(format!("no EQ preset {n}")),
@@ -181,8 +193,13 @@ impl Hub {
             Command::Set(items) => Some(items.clone()),
             _ => None,
         };
+        let loads_setup = matches!(c, Command::LoadSetup(_) | Command::LoadFactory);
         if !self.send(c) {
             return Err("not connected".into());
+        }
+        if loads_setup {
+            self.ramps.lock().unwrap().clear();
+            *self.limit_until.lock().unwrap() = Some(Instant::now() + SETUP_LIMIT);
         }
         if let Some(items) = optimistic {
             let mut changed = serde_json::Map::new();
@@ -196,7 +213,7 @@ impl Hub {
                 }
             }
             if !changed.is_empty() {
-                let _ = self.app.emit("update", json!({ "kind": "params", "p": changed, "origin": Origin::App }));
+                let _ = self.app.emit("update", json!({ "kind": "params", "p": changed, "origin": Origin::App, "lastOut": *self.last_out.lock().unwrap() }));
                 tray::refresh(&self.app);
             }
         }
@@ -210,6 +227,7 @@ impl Hub {
             return; // from a connection that has been replaced
         }
         let mut tray_dirty = false;
+        let mut limit_now = false;
         let payload = {
             let mut m = self.model.lock().unwrap();
             match u {
@@ -272,7 +290,8 @@ impl Hub {
                             }
                         }
                     }
-                    json!({ "kind": "params", "p": changed, "origin": origin, "turned": if turned { vol_changed.clone() } else { None } })
+                    limit_now = origin == Origin::Device && vols > 0 && self.limit_until.lock().unwrap().is_some_and(|t| Instant::now() < t);
+                    json!({ "kind": "params", "p": changed, "origin": origin, "turned": if turned { vol_changed.clone() } else { None }, "lastOut": *self.last_out.lock().unwrap() })
                 }
                 Update::Setups(s) => {
                     m.setups = s.clone();
@@ -301,6 +320,9 @@ impl Hub {
         let _ = self.app.emit("update", payload);
         if tray_dirty {
             tray::refresh(&self.app);
+        }
+        if limit_now {
+            self.apply_limits();
         }
     }
 
@@ -454,6 +476,14 @@ impl Hub {
         if !self.usable() {
             return;
         }
+        {
+            // a rise in progress ends at the limit too
+            let mut ramps = self.ramps.lock().unwrap();
+            let targets: Vec<(String, i32)> = ramps.iter().map(|(ch, t)| (ch.clone(), *t)).collect();
+            for (ch, t) in targets {
+                ramps.insert(ch.clone(), self.limit_raw(&ch, t));
+            }
+        }
         for c in schema::outputs() {
             let Some(cur) = self.value(&vol_key(c)) else { continue };
             let lim = self.limit_raw(&c.key, cur);
@@ -471,6 +501,12 @@ impl Hub {
         *self.last_out.lock().unwrap() = c.key.clone();
         let target = self.limit_raw(ch, target);
         let delta = target - cur;
+        if delta == 0 {
+            // nothing to send; the window is told the value that stays (it may have asked for more)
+            let mut p = serde_json::Map::new();
+            p.insert(vol_key(c), json!(cur));
+            let _ = self.app.emit("update", json!({ "kind": "params", "p": p, "origin": Origin::App, "lastOut": c.key }));
+        }
         let mut moves = vec![(c.key.clone(), cur, target)];
         let cfg = self.config();
         if cfg.volume.link.iter().any(|x| x == ch) && delta != 0 {

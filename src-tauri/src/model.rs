@@ -90,9 +90,11 @@ pub fn key(addr: u8, idx: u8) -> String {
     format!("{addr}.{idx}")
 }
 
+/// Address and index of a key as `key` writes it ("3.12"; not "03.12" or "+3.12").
 pub fn split_key(k: &str) -> Option<(u8, u8)> {
     let (a, i) = k.split_once('.')?;
-    Some((a.parse().ok()?, i.parse().ok()?))
+    let (a, i): (u8, u8) = (a.parse().ok()?, i.parse().ok()?);
+    (key(a, i) == k).then_some((a, i))
 }
 
 /// A key that can be sent: address 0–12 (13/14 are preset data), index within the container
@@ -102,5 +104,22 @@ pub fn valid_key(k: &str) -> bool {
         Some((12, i)) => i < 64,
         Some((a, i)) => a < 12 && i < 32,
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_have_one_spelling() {
+        assert_eq!(split_key("3.12"), Some((3, 12)));
+        assert_eq!(split_key("12.63"), Some((12, 63)));
+        for k in ["03.12", "+3.12", "3.012", "3.12 ", "3", "3.", ".12", "3.12.1", "-3.12", "256.1"] {
+            assert_eq!(split_key(k), None, "{k:?}");
+            assert!(!valid_key(k), "{k:?}");
+        }
+        assert!(valid_key("11.31") && valid_key("12.63"));
+        assert!(!valid_key("13.4") && !valid_key("11.32") && !valid_key("12.64"));
     }
 }

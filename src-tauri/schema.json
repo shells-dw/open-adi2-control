@@ -1,7 +1,7 @@
 {
  "api": 1,
  "schema": "1",
- "about": "ADI-2 parameters. Sources: RME MIDI table 1.0, ADI-2 Pro EX manual v4.0, ADI-2 Remote manual v2.2, and parameters reported by an ADI-2 Pro EX. Values are integers as the unit uses them; display value = value * scale. EQ frequencies are plain Hz. 'names' lists the value names, index = value - 'base' (0 unless given).",
+ "about": "ADI-2 parameters. Sources: RME MIDI table 1.2, ADI-2 Pro EX manual v4.0, ADI-2 Remote manual v2.2, and parameters reported by an ADI-2 Pro EX. Values are integers as the unit uses them; display value = value * scale. EQ frequencies are plain Hz. 'names' lists the value names, index = value - 'base' (0 unless given).",
  "models": {
   "113": "dac",
   "114": "pro",
@@ -2783,7 +2783,7 @@
      "with Setup"
     ],
     "note": "with Setup: loading a setup also sets the volume stored in it",
-    "source": "RME MIDI table 1.0 (device index 62)"
+    "source": "RME MIDI table 1.2 (device index 62)"
    }
   ]
  },

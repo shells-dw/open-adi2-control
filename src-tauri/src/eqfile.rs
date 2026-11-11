@@ -295,4 +295,52 @@ mod tests {
         let open_form = text.replace("/>", "></val>").replace(r#"<val e="Version" v="2"></val>"#, r#"<val e="Version" v="2"/>"#);
         assert_eq!(read(&open_form).unwrap()[0].l[&5], 105);
     }
+
+    #[test]
+    fn damaged_files_do_not_panic() {
+        let mut p = preset(20);
+        p.dual = true;
+        p.r = p.l.clone();
+        let good = write(&[preset(1), p]).into_bytes();
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        let junk = [b"999999999999999999999".as_slice(), b"-1", b"NaN", b"inf", b"1e308", b"<", b">", b"\"", b"&", b"EQPreset0Left", b"EQPreset255Right", b"", b"\xff"];
+        for _ in 0..20_000 {
+            let mut b = good.clone();
+            for _ in 0..1 + next(4) {
+                let at = next(b.len());
+                match next(4) {
+                    0 => b[at] = next(256) as u8,
+                    1 => b.truncate(at),
+                    2 => {
+                        let j = junk[next(junk.len())];
+                        b.splice(at..at, j.iter().copied());
+                    }
+                    _ => {
+                        let end = (at + next(12)).min(b.len());
+                        let j = junk[next(junk.len())];
+                        b.splice(at..end, j.iter().copied());
+                    }
+                }
+                if b.is_empty() {
+                    break;
+                }
+            }
+            if let Ok(list) = read(&String::from_utf8_lossy(&b)) {
+                for p in list {
+                    assert!((1..=20).contains(&p.n), "slot {}", p.n);
+                    for (i, v) in p.l.iter().chain(&p.r) {
+                        assert!((3..=27).contains(i), "index {i}");
+                        assert!((-2048..=20470).contains(v), "value {v} at {i}");
+                    }
+                    assert!(p.r.keys().all(|i| *i <= 19), "right side has bands only");
+                }
+            }
+        }
+    }
 }

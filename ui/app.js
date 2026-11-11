@@ -143,6 +143,7 @@
     // volumes are not shown ahead of the hub: it applies the limit and the rise speed and
     // sends the value it set (also when the shown value stays, e.g. at the limit)
     if (!isVolKey(k)) {
+      if (!undoSets.has(k)) undoSets.set(k, S.p.get(k));
       S.p.set(k, v);
       notify([k]);
     }
@@ -150,11 +151,23 @@
     if (!setFrame) setFrame = requestAnimationFrame(flushSets);
   }
   const isVolKey = (k) => outputs().some((c) => key(c.addr, 12) === k);
+  /** values before the sets not yet sent, to show again when the app refuses them */
+  const undoSets = new Map();
   function flushSets() {
     setFrame = 0;
     const items = [...pendingSets.entries()];
+    const undo = new Map(undoSets);
     pendingSets.clear();
-    if (items.length) invoke('set', { items }).catch((e) => toast(e, true));
+    undoSets.clear();
+    if (items.length) invoke('set', { items }).catch((e) => {
+      toast(e, true);
+      for (const [k, v] of items) {
+        if (undo.has(k) && S.p.get(k) === v) {
+          if (undo.get(k) === undefined) S.p.delete(k); else S.p.set(k, undo.get(k));
+        }
+      }
+      notify(items.map(([k]) => k));
+    });
   }
 
   let toastTimer = null;
@@ -263,10 +276,11 @@
     const lo = o.min, hi = o.max;
     const toPos = (v) => (o.log ? Math.log(v / lo) / Math.log(hi / lo) : (v - lo) / (hi - lo));
     const fromPos = (t) => (o.log ? lo * Math.pow(hi / lo, t) : lo + t * (hi - lo));
+    const grid = (v) => (v < 100 ? 1 : v < 1000 ? 5 : v < 5000 ? 10 : 100);
     const snap = (v) => {
       v = Math.min(hi, Math.max(lo, v));
       if (o.log) {
-        const st = v < 100 ? 1 : v < 1000 ? 5 : v < 5000 ? 10 : 100;
+        const st = grid(v);
         return Math.round(v / st) * st;
       }
       const st = o.step || 1;
@@ -310,14 +324,18 @@
     svg.addEventListener('pointercancel', () => { drag = null; });
     const stepBy = (dir, fine) => {
       if (cur === undefined || o.disabled?.()) return;
-      if (o.log) commit(cur * Math.pow(fine ? 1.01 : 1.06, dir));
-      else commit(cur + dir * (o.step || 1) * (fine ? 1 : o.coarse || 1));
+      if (o.log) {
+        // at least one step of the grid (1 % of 150 Hz is less than its 5 Hz step)
+        const next = snap(cur * Math.pow(fine ? 1.01 : 1.06, dir));
+        commit(next !== cur ? next : cur + dir * grid(dir > 0 ? cur : cur - 1));
+      } else commit(cur + dir * (o.step || 1) * (fine ? 1 : o.coarse || 1));
     };
     svg.addEventListener('wheel', (e) => {
       const w = (S.config && S.config.ui.wheel) || 'all';
       if (w === 'off' || (w === 'volume' && !o.volume)) return;
       e.preventDefault();
-      stepBy(e.deltaY < 0 ? 1 : -1, e.shiftKey);
+      const n = wheelSteps(svg, e);
+      if (n) stepBy(n, e.shiftKey);
     }, { passive: false });
     svg.addEventListener('keydown', (e) => {
       if (e.key === 'ArrowUp' || e.key === 'ArrowRight') { stepBy(1, e.shiftKey); e.preventDefault(); }
@@ -371,17 +389,49 @@
     return kb;
   }
 
+  /**
+   * Wheel steps of an event, −1 … 1: a mouse wheel notch is one step; a touchpad's many small
+   * events add up to one step per 40 px.
+   */
+  const wheelState = new WeakMap();
+  function wheelSteps(el, e) {
+    const d = e.deltaMode === 1 ? e.deltaY * 40 : e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY;
+    if (!d) return 0;
+    const st = wheelState.get(el) || { acc: 0, at: 0 };
+    wheelState.set(el, st);
+    if (e.timeStamp - st.at > 300 || Math.sign(d) !== Math.sign(st.acc)) st.acc = 0;
+    st.at = e.timeStamp;
+    st.acc += d;
+    if (Math.abs(st.acc) < 40) return 0;
+    const dir = st.acc < 0 ? 1 : -1;
+    st.acc = 0;
+    return dir;
+  }
+
   // ---------------------------------------------------------------- dialogs
+  // One <dialog> for all. `dlgDone` settles the promise of the dialog on screen when it closes
+  // without a button. The close event comes later than close(): one that arrives while a newer
+  // dialog is open belongs to the dialog before it.
+  let dlgDone = null;
+  $('#dlg').addEventListener('close', () => {
+    if ($('#dlg').open) return;
+    const done = dlgDone;
+    dlgDone = null;
+    if (done) done();
+  });
   function dialog(title, body, actions) {
     const d = $('#dlg');
-    if (d.open) d.close(); // (its promise, if any, settles through the close event)
+    const done = dlgDone;
+    dlgDone = null;
+    if (d.open) d.close();
+    if (done) done(); // the dialog this one replaces
     d.replaceChildren(h('h3', null, title), body, h('div', { class: 'actions' }, actions));
     d.showModal();
     return d;
   }
   /** Resolve `fallback` when the dialog closes without a button (Escape, or replaced). */
   function onDialogClose(d, resolve, fallback) {
-    d.addEventListener('close', () => resolve(fallback), { once: true });
+    dlgDone = () => resolve(fallback);
   }
   function confirmDlg(title, text, okText = 'OK') {
     return new Promise((resolve) => {
@@ -472,7 +522,11 @@
       set: (side, idx, v) => {
         const e = ed();
         if (!e) return;
-        if (side === 'R' && e.dual && idx >= 3 && idx <= 19) e.R[idx] = v; else e.L[idx] = v;
+        if (side === 'R' && e.dual && idx >= 3 && idx <= 19) e.R[idx] = v;
+        else {
+          e.L[idx] = v;
+          if (!e.dual && idx >= 3 && idx <= 19) e.R[idx] = v; // one EQ for both sides
+        }
         onChange();
       },
       dual: () => !!(ed() && ed().dual),
@@ -577,7 +631,8 @@
       const fp = eqParam(drag.f), gp = eqParam(drag.g);
       let f = m.F0 * Math.pow(m.F1 / m.F0, Math.min(1, Math.max(0, mx / m.W)));
       f = Math.min(fp.max, Math.max(fp.min, f));
-      f = f < 100 ? Math.round(f) : f < 1000 ? Math.round(f / 5) * 5 : f < 5000 ? Math.round(f / 10) * 10 : Math.round(f / 100) * 100;
+      const fst = Math.max(fp.step || 1, f < 100 ? 1 : f < 1000 ? 5 : f < 5000 ? 10 : 100);
+      f = Math.min(fp.max, Math.max(fp.min, Math.round(f / fst) * fst));
       const db = ((m.H / 2 - my) / (m.H / 2 - 8)) * m.DB;
       const graw = Math.round(Math.min(gp.max, Math.max(gp.min, db)) / 0.5);
       const cut = drag.type && ['lowpass', 'highpass'].includes(EQ.kindOf(drag, src.get(side, drag.type) ?? 0));
@@ -591,11 +646,15 @@
     cv.addEventListener('wheel', (e) => {
       const { best } = hit(e);
       if (!best || (src.live && !usable())) return;
+      if (((S.config && S.config.ui.wheel) || 'all') !== 'all') return;
       e.preventDefault();
+      const n = wheelSteps(cv, e);
+      if (!n) return;
       const qp = eqParam(best.b.q);
       const side = sideOf();
       const cur = src.get(side, best.b.q) ?? 10;
-      const next = Math.min(Math.round(qp.max * 10), Math.max(Math.round(qp.min * 10), cur + (e.deltaY < 0 ? 1 : -1)));
+      const next = Math.min(Math.round(qp.max * 10), Math.max(Math.round(qp.min * 10), cur + n));
+      if (next === cur) return;
       src.set(side, best.b.q, next);
       redraw();
     }, { passive: false });
@@ -954,6 +1013,11 @@
   }
   const editorSig = () => JSON.stringify([S.editor.name, S.editor.dual, S.editor.L, S.editor.dual ? S.editor.R : null]);
   const editorChanged = () => S.editor && S.editor.base !== editorSig();
+  /** true = the editor may be replaced (no changes, or the user discards them). */
+  async function keepOrDiscard() {
+    if (!editorChanged()) return true;
+    return confirmDlg('Discard changes?', `Preset ${S.editor.n} in the editor has changes that are not stored on the unit.`, 'Discard');
+  }
 
   function pagePresets() {
     if (!S.editor) presetToEditor(1);
@@ -973,8 +1037,9 @@
       }));
     };
     const nameIn = h('input', { type: 'text', maxlength: 14, placeholder: 'Name', style: { width: '150px' }, oninput: () => { S.editor.name = nameIn.value; drawGrid(); } });
-    const target = h('select', { 'aria-label': 'Listen on', onchange: () => { S.ab = null; drawAb(); } }, outputs().filter((c) => shows(key(c.addr, 12), SEC.output.vol, c)).map((c) => h('option', { value: c.key, text: chName(c) })));
-    target.value = S.lastOut && CH[S.lastOut] ? S.lastOut : 'line';
+    const target = h('select', { 'aria-label': 'Listen on', onchange: () => { S.listenOn = target.value; S.ab = null; drawAb(); } }, outputs().filter((c) => shows(key(c.addr, 12), SEC.output.vol, c)).map((c) => h('option', { value: c.key, text: chName(c) })));
+    // the output chosen before (the page is drawn again after a store), else the one last turned
+    target.value = [S.ab && S.ab.ch, S.listenOn, S.lastOut, 'line'].find((k) => k && [...target.options].some((o) => o.value === k)) || target.options[0]?.value;
     const editorItems = (c) => {
       const items = [];
       for (let i = 3; i <= 19; i++) { items.push([key(c.eq, i), S.editor.L[i]]); if (S.editor.dual) items.push([key(c.eqR, i), S.editor.R[i]]); }
@@ -994,7 +1059,10 @@
       // restored by selecting it again; Temp (1) can't be selected and is left out)
       if (!S.ab || S.ab.ch !== c.key) {
         const before = [];
-        for (const [k] of after) if (has(k)) before.push([k, get(k)]);
+        const keys = [key(c.addr, SEC.output.dualeq.idx), key(c.eq, 2)];
+        for (let i = 3; i <= 19; i++) keys.push(key(c.eq, i), key(c.eqR, i));
+        for (let i = 21; i <= 26; i++) keys.push(key(c.eq, i));
+        for (const k of keys) if (has(k)) before.push([k, get(k)]);
         const presetKey = key(c.eq, 28);
         if (has(presetKey) && get(presetKey) !== 1) before.push([presetKey, get(presetKey)]);
         S.ab = { ch: c.key, before, on: 'B' };
@@ -1086,9 +1154,10 @@
       const cb = h('input', { type: 'checkbox', checked: true, 'aria-label': `Import ${p.name || `preset ${p.n}`}` });
       const slot = h('select', { 'aria-label': 'Store in slot' }, slotOpts());
       slot.value = String(Math.min(20, Math.max(1, p.n)));
-      const edit = h('button', { class: 'btn', title: 'Open in the editor without storing', onclick: () => {
+      const edit = h('button', { class: 'btn', title: 'Open in the editor without storing', onclick: async () => {
         d.close();
         const n = Number(slot.value);
+        if (!(await keepOrDiscard())) return;
         const def = S.schema.eqDefaults.values;
         const L = {}, R = {};
         for (let i = 3; i <= 26; i++) if (i !== 20) L[i] = p.L[i] !== undefined ? p.L[i] : def[i];
@@ -1240,7 +1309,10 @@
     const profSel = h('select', { 'aria-label': 'Volume limit profile', onchange: () => saveProfiles(live().profiles, Number(profSel.value)).then(drawPage) },
       profiles.map((p, i) => h('option', { value: i, text: p.name })));
     profSel.value = String(pIdx);
-    pageSubs.add(() => { profSel.value = String(S.config.volume.profile); });
+    pageSubs.add(() => {
+      // switched in the tray: the limits shown belong to the other profile
+      if (S.config.volume.profile !== pIdx || S.config.volume.profiles.length !== profiles.length) scheduleRedraw();
+    });
     const profName = h('input', { type: 'text', value: prof.name, maxlength: 24, style: { width: '140px' }, 'aria-label': 'Profile name' });
     profName.addEventListener('change', () => { const { profiles, pIdx } = live(); saveProfiles(profiles.map((p, i) => (i === pIdx ? { ...p, name: profName.value.trim() || p.name } : p))).then(drawPage); });
     const addProf = h('button', { class: 'btn', title: 'Another set of limits; switch between them in the tray menu', onclick: () => { const { profiles, pIdx } = live(); saveProfiles([...profiles, { name: `Profile ${profiles.length + 1}`, limit: { ...(profiles[pIdx] || {}).limit } }], profiles.length).then(drawPage); } }, 'Add');
@@ -1591,7 +1663,7 @@
   }
 
   /** What the headphone EQ tab (hp.js) needs from here. */
-  const ctx = () => ({ h, S, invoke, toast, confirmDlg, fmtHz, importPresets, chName, outputs, go, cssColor, guard, has, key, SEC, CH });
+  const ctx = () => ({ h, S, invoke, toast, confirmDlg, keepOrDiscard, fmtHz, importPresets, chName, outputs, go, cssColor, guard, has, key, SEC, CH });
 
   function renderConn() {
     const el = $('#conn');
@@ -1635,7 +1707,8 @@
     clearTimeout(redrawTimer);
     redrawTimer = setTimeout(() => { if (!$('#dlg').open) drawPage(); else scheduleRedraw(); }, 200);
   }
-  const shape = () => JSON.stringify([S.device.connected, S.device.ready, S.device.model, S.device.answering && S.device.connected, S.device.read_only]);
+  const shape = () => JSON.stringify([S.device.connected, S.device.ready, S.device.model, S.device.answering && S.device.connected, S.device.read_only,
+    S.device.connected ? null : S.device.problem && S.device.problem.text]);
 
   function onUpdate(u) {
     if (DEBUG) log(`update ${u.kind}${u.kind === 'device' ? ` ${JSON.stringify(u.device)}` : u.kind === 'params' ? ` ${Object.keys(u.p).length} keys` : ''}`);
@@ -1661,9 +1734,7 @@
         const modeChange = basicKey && ks.includes(basicKey) && (S.p.get(basicKey) === 5) !== (u.p[basicKey] === 5);
         for (const k of ks) S.p.set(k, u.p[k]);
         if (fresh || modeChange) scheduleRedraw();
-        if (u.origin === 'device' && S.device.ready) {
-          for (const c of outputs()) if (u.p[key(c.addr, 12)] !== undefined) S.lastOut = c.key;
-        }
+        if (u.lastOut && CH[u.lastOut]) S.lastOut = u.lastOut;
         if (u.turned) followOutput(u.turned);
         notify(ks);
         if (SEC.device.srate && ks.includes(key(12, SEC.device.srate.idx))) renderConn();
@@ -1675,11 +1746,12 @@
         break;
       case 'presets':
         S.presets = u.presets;
-        if (S.editor && !editorChanged() && S.page === 'presets') {
-          const n = S.editor.n;
-          presetToEditor(n);
-          drawPage();
-        } else for (const fn of pageSubs) fn();
+        // an editor without changes shows the preset as it is now, whichever page is open
+        if (S.editor && !editorChanged()) {
+          presetToEditor(S.editor.n);
+          if (S.page === 'presets') { drawPage(); break; }
+        }
+        for (const fn of pageSubs) fn();
         break;
       case 'status': {
         const prev = S.status;

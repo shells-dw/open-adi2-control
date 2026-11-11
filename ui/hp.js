@@ -39,26 +39,28 @@
     }
     if (workerOk && worker) {
       return new Promise((resolve, reject) => {
+        const w = worker;
         const onMsg = (e) => {
           if (e.data.id !== id) return;
-          worker.removeEventListener('message', onMsg);
-          worker.removeEventListener('error', onErr);
+          w.removeEventListener('message', onMsg);
+          w.removeEventListener('error', onErr);
           if (e.data.error) reject(new Error(e.data.error)); else resolve(e.data);
         };
         const onErr = (e) => {
-          worker.removeEventListener('message', onMsg);
-          worker.removeEventListener('error', onErr);
+          w.removeEventListener('message', onMsg);
+          w.removeEventListener('error', onErr);
           e.preventDefault && e.preventDefault();
           // module workers not supported here: fit on the main thread from now on
+          // (every fit waiting on this worker gets this event)
           workerOk = false;
-          try { worker.terminate(); } catch { /* already gone */ }
-          worker = null;
+          try { w.terminate(); } catch { /* already gone */ }
+          if (worker === w) worker = null;
           if (window.HP.log) window.HP.log('module worker unavailable, fitting on the main thread');
           resolve(runFit(meas, target, opt));
         };
-        worker.addEventListener('message', onMsg);
-        worker.addEventListener('error', onErr);
-        worker.postMessage({ id, meas, target, opt });
+        w.addEventListener('message', onMsg);
+        w.addEventListener('error', onErr);
+        w.postMessage({ id, meas, target, opt });
       });
     }
     return core().then((K) => {
@@ -368,7 +370,8 @@
       const { L } = toPresetValues(r.filters, S.schema.eqDefaults.values);
       return { n, name: (nameIn.value || r.hpName).trim().slice(0, 14), empty: false, dual: false, L, R: {} };
     };
-    function toEditor(r) {
+    async function toEditor(r) {
+      if (!(await X.keepOrDiscard())) return;
       // into the first empty slot
       const free = S.presets.find((p) => p.empty === true);
       const n = free ? free.n : S.editor ? S.editor.n : 1;

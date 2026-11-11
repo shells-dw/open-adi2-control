@@ -389,3 +389,110 @@ mod value_list_tests {
         assert_eq!(format_value(r.param, "dac", r.channel, true, 3), "USB", "the ADI-2 DAC has no DAC mode list");
     }
 }
+
+#[cfg(test)]
+mod consistency_tests {
+    use super::*;
+    use crate::protocol::{decode_param, encode_param, is_freq, Param};
+
+    const MODELS: [&str; 4] = ["dac", "pro", "se", "ex"];
+
+    fn sections() -> Vec<(&'static str, Vec<u8>)> {
+        let ch = channels();
+        vec![
+            ("output", ch.iter().filter(|c| c.output).map(|c| c.addr).collect()),
+            ("input", ch.iter().filter(|c| !c.output).map(|c| c.addr).collect()),
+            ("eq", ch.iter().flat_map(|c| [c.eq, c.eq_r]).collect()),
+            ("device", vec![12]),
+        ]
+    }
+
+    #[test]
+    fn every_value_survives_the_wire() {
+        for (section, addrs) in sections() {
+            let list = schema()["params"][section].as_array().unwrap();
+            let mut seen = std::collections::BTreeSet::new();
+            for p in list {
+                let id = p["id"].as_str().unwrap();
+                let idx = p["idx"].as_u64().unwrap() as u8;
+                assert!(seen.insert(idx), "{section}.{id}: index {idx} used twice");
+                assert!(idx < if section == "device" { 64 } else { 32 }, "{section}.{id}: index {idx}");
+                let values: Vec<i32> = match p["type"].as_str().unwrap_or("level") {
+                    "toggle" => vec![0, 1],
+                    "action" => vec![0],
+                    "select" => MODELS
+                        .iter()
+                        .flat_map(|m| {
+                            let base = value_base(p, m);
+                            let line = value_names(p, m, channel("line"), false).map_or(0, |n| n.len()) as i32;
+                            let ph = value_names(p, m, channel("ph12"), false).map_or(0, |n| n.len()) as i32;
+                            let dm = value_names(p, m, channel("line"), true).map_or(0, |n| n.len()) as i32;
+                            base..base + line.max(ph).max(dm)
+                        })
+                        .collect(),
+                    _ => {
+                        let (lo, hi) = raw_range(p);
+                        assert!(lo <= hi, "{section}.{id}: range");
+                        (lo..=hi).collect()
+                    }
+                };
+                assert!(!values.is_empty(), "{section}.{id}: no values");
+                for &addr in &addrs {
+                    for &value in &values {
+                        let sent = Param { addr, idx, value };
+                        let back = decode_param(encode_param(sent));
+                        if is_freq(addr, idx) && value > 0x7ff {
+                            assert_eq!(back.value, (value as f64 / 10.0).round() as i32 * 10, "{section}.{id} {value} Hz");
+                        } else {
+                            assert_eq!(back, sent, "{section}.{id} = {value} on address {addr}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn display_values_round_trip() {
+        for (section, _) in sections() {
+            for p in schema()["params"][section].as_array().unwrap() {
+                let id = p["id"].as_str().unwrap();
+                match p["type"].as_str().unwrap_or("level") {
+                    "select" => {
+                        for m in MODELS {
+                            for (ch, dac_mode) in [("line", false), ("ph12", false), ("line", true)] {
+                                let c = channel(ch);
+                                let Some(names) = value_names(p, m, c, dac_mode) else { continue };
+                                let base = value_base(p, m);
+                                for (i, name) in names.iter().enumerate() {
+                                    let raw = base + i as i32;
+                                    assert_eq!(&format_value(p, m, c, dac_mode, raw), name);
+                                    // a name is the first value that carries it; an index is itself
+                                    let first = base + names.iter().position(|n| n.eq_ignore_ascii_case(name)).unwrap() as i32;
+                                    let by_name = parse_value(p, m, c, dac_mode, name, None);
+                                    assert!(by_name == Ok(first) || name.parse::<i32>().is_ok(), "{section}.{id} {m}: {name:?} → {by_name:?}");
+                                    assert_eq!(parse_value(p, m, c, dac_mode, &format!("#{raw}"), None), Ok(raw));
+                                }
+                                for out in [base - 1, base + names.len() as i32] {
+                                    assert_eq!(format_value(p, m, c, dac_mode, out), format!("#{out}"), "{section}.{id} {m}");
+                                }
+                            }
+                        }
+                    }
+                    "toggle" | "action" => {}
+                    _ => {
+                        let (lo, hi) = raw_range(p);
+                        for raw in lo..=hi {
+                            assert_eq!(from_display(p, to_display(p, raw)), raw, "{section}.{id} raw {raw}");
+                            let text = format_value(p, "pro", None, false, raw);
+                            assert_eq!(parse_value(p, "pro", None, false, &text, None), Ok(raw), "{section}.{id}: {text:?}");
+                        }
+                        assert_eq!(from_display(p, f64::MAX), hi);
+                        assert_eq!(from_display(p, f64::MIN), lo);
+                        assert_eq!(from_display(p, f64::NAN).clamp(lo, hi), from_display(p, f64::NAN));
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,6 +1,6 @@
 //! RME ADI-2 series SysEx codec (the protocol of the unit's USB-MIDI port).
 //!
-//! Source: RME "MIDI-Protocol for RME ADI-2 DAC, ADI-2 Pro and ADI-2/4 Pro SE/EX" 1.0
+//! Source: RME "MIDI-Protocol for RME ADI-2 DAC, ADI-2 Pro and ADI-2/4 Pro SE/EX" 1.2
 //! (2026-10-29), with corrections found on an ADI-2 Pro EX.
 //!
 //!   F0 00 20 0D <device id> <command> <data…> F7
@@ -604,6 +604,21 @@ mod tests {
     }
 
     #[test]
+    fn preset_store_never_carries_index_20_or_27() {
+        let all: Vec<(u8, i32)> = (0..32).map(|i| (i, 1)).collect();
+        let msgs = store_eq_preset(0x72, 5, &all, &all, true);
+        let sent: Vec<Param> = msgs.iter().flat_map(|m| match parse(m).unwrap().msg {
+            Msg::Params(p) => p,
+            _ => vec![],
+        }).collect();
+        let l: Vec<u8> = sent.iter().filter(|p| p.addr == PRESET_ADDR_L).map(|p| p.idx).collect();
+        let r: Vec<u8> = sent.iter().filter(|p| p.addr == PRESET_ADDR_R).map(|p| p.idx).collect();
+        assert_eq!(l, (3..=19).chain(21..=26).chain([PRESET_STORE_IDX]).collect::<Vec<u8>>());
+        assert_eq!(r, (3..=19).collect::<Vec<u8>>());
+        assert!(msgs.iter().all(|m| m.len() <= 256), "message length limit");
+    }
+
+    #[test]
     fn splitter_handles_chunks_and_noise() {
         let mut s = Splitter::default();
         let mut out = Vec::new();
@@ -615,7 +630,7 @@ mod tests {
 
 #[cfg(test)]
 mod rme_example_tests {
-    //! The "Examples" sheet of RME's MIDI table 1.0: an ADI-2/4 Pro SE's answer to `03 09`
+    //! The "Examples" sheet of RME's MIDI table 1.2: an ADI-2/4 Pro SE's answer to `03 09`
     //! (8 parameter messages and 9 setup names) and the answers to EQ preset requests.
     use super::*;
     use std::collections::BTreeMap;

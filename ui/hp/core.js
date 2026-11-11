@@ -136,7 +136,8 @@ export function buildSlots(opt) {
     slots.push({ id: 'B2', label: 'Band 2', type: 'peak', fMin: 20, fMax: 20000, ...q(0.5, 9.9), ...base });
     slots.push({ id: 'B3', label: 'Band 3', type: 'peak', fMin: 20, fMax: 20000, ...q(0.5, 9.9), ...base });
     slots.push({ id: 'B4', label: 'Band 4', type: 'peak', fMin: 200, fMax: 20000, ...q(0.5, 5.0), ...base });
-    const b5shelf = opt.band5Type === 'highshelf' || (opt.slowComp && opt.slowBand === 'B5');
+    // (the Slow filter compensation uses Band 5 also when Treble is chosen for it but not in use)
+    const b5shelf = opt.band5Type === 'highshelf' || (opt.slowComp && (opt.slowBand === 'B5' || !opt.useBT));
     slots.push({ id: 'B5', label: 'Band 5', type: b5shelf ? 'highshelf' : 'peak', fMin: 200, fMax: 20000, ...q(0.5, 5.0), ...base });
     if (opt.useBT) {
       slots.push({ id: 'BB', label: 'Bass', type: 'lowshelf', fMin: 20, fMax: 150, ...q(0.5, 1.5), ...base, fStep: () => 1 });

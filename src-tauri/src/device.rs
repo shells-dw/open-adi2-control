@@ -11,7 +11,7 @@
 use crate::model::{empty_presets, key, split_key, Command, DeviceInfo, Origin, Preset, Problem, Update};
 use crate::protocol::{self as p, Msg, Param};
 use crate::schema::{self, ids};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,8 @@ const READBACK: Duration = Duration::from_millis(1500);
 const RESYNC: Duration = Duration::from_secs(30);
 const PRESETS_EVERY: Duration = Duration::from_secs(120);
 const PRESET_GAP: Duration = Duration::from_millis(40);
+/// from one preset store to the next: flags word (30 ms) and read-back (430 ms) of the first
+const STORE_GAP: Duration = Duration::from_millis(500);
 const SILENT: Duration = Duration::from_secs(4);
 const REPROBE: Duration = Duration::from_secs(3);
 const WATCH: Duration = Duration::from_secs(1);
@@ -78,6 +80,8 @@ enum Timer {
     PresetReq(u8),
     /// a message that must go out (preset store flags word, read-back of one preset)
     Send(Vec<u8>),
+    /// the unit's temporary preset memory is free again: next queued store
+    StoreNext,
 }
 
 impl Timer {
@@ -110,8 +114,14 @@ pub struct Engine {
     /// value and is ignored for the key until the read-back
     sent_at: HashMap<String, Instant>,
     setups: Vec<String>,
+    setups_dirty: bool,
     presets: Vec<Preset>,
     preset_cursor: Option<u8>,
+    /// name received for a slot last seen empty, until its flags word says whether it is filled
+    preset_name: Option<(u8, String)>,
+    /// preset stores and renames waiting for the one in progress (the unit has one temporary
+    /// preset memory; data of a second store before the first flags word would be stored twice)
+    store_queue: VecDeque<Command>,
     last_status: Option<Vec<u8>>,
     last_device: Option<DeviceInfo>,
     /// since the port was opened: messages sent, bytes and RME messages received (for the
@@ -170,10 +180,13 @@ impl Engine {
             pending: BTreeMap::new(),
             sent_at: HashMap::new(),
             setups: vec![String::new(); 9],
+            setups_dirty: false,
             presets: empty_presets(),
             preset_cursor: None,
             last_status: None,
             last_device: None,
+            store_queue: VecDeque::new(),
+            preset_name: None,
             sent: 0,
             rx_bytes: 0,
             rx_rme: 0,
@@ -232,6 +245,11 @@ impl Engine {
                 Timer::Send(buf) => {
                     if self.id.is_some() {
                         self.tx(&buf);
+                    }
+                }
+                Timer::StoreNext => {
+                    if let Some(c) = self.store_queue.pop_front() {
+                        self.on_command(c);
                     }
                 }
             }
@@ -339,8 +357,11 @@ impl Engine {
         self.pending.clear();
         self.sent_at.clear();
         self.setups = vec![String::new(); 9];
+        self.setups_dirty = false;
         self.presets = empty_presets();
         self.preset_cursor = None;
+        self.preset_name = None;
+        self.store_queue.clear();
         self.last_status = None;
         self.sent = 0;
         self.rx_bytes = 0;
@@ -468,22 +489,27 @@ impl Engine {
             Msg::Params(params) if m.cmd == p::cmd::PARAMS_TO_REMOTE => self.on_params(params),
             Msg::SetupName { n, name } => {
                 let i = (n - 1) as usize;
+                let first = !self.ready && n == 9;
                 if self.setups[i] != name {
                     self.setups[i] = name;
-                    if self.ready && n != 9 {
-                        self.emit(Update::Setups(self.setups.clone()));
-                    }
+                    self.setups_dirty = true;
+                }
+                // before the first read is complete, the names go out together
+                if self.setups_dirty && (self.ready || first) {
+                    self.setups_dirty = false;
+                    self.emit(Update::Setups(self.setups.clone()));
                 }
                 if n == 9 {
-                    self.emit(Update::Setups(self.setups.clone()));
                     self.set_ready();
                 }
             }
             Msg::PresetName { n, name } => {
                 let e = &mut self.presets[(n - 1) as usize];
-                // an empty slot reports a placeholder ("EQ Preset 3"); its flags word clears it
-                let name = if e.empty == Some(true) { String::new() } else { name };
-                if e.name != name {
+                // an empty slot reports a placeholder ("EQ Preset 3"). The flags word follows the
+                // name: for a slot last seen empty the name waits for it
+                if e.empty == Some(true) {
+                    self.preset_name = Some((n, name));
+                } else if e.name != name {
                     e.name = name;
                     self.presets_changed();
                 }
@@ -514,6 +540,12 @@ impl Engine {
                     }
                     e.empty = Some(f.empty);
                     e.dual = f.dual;
+                    if let Some((_, name)) = self.preset_name.take().filter(|(n, _)| *n == f.n && !f.empty) {
+                        if e.name != name {
+                            e.name = name;
+                            presets_touched = true;
+                        }
+                    }
                     if f.empty && (!e.l.is_empty() || !e.r.is_empty() || !e.name.is_empty()) {
                         e.l.clear();
                         e.r.clear();
@@ -616,6 +648,10 @@ impl Engine {
             }
             return;
         };
+        if matches!(c, Command::StorePreset { .. } | Command::RenamePreset(..)) && self.has(&Timer::StoreNext) {
+            self.store_queue.push_back(c);
+            return;
+        }
         match c {
             Command::Set(items) => {
                 let mut applied = Vec::new();
@@ -640,6 +676,8 @@ impl Engine {
                 }
             }
             Command::LoadSetup(n) if (1..=9).contains(&n) => {
+                self.flush();
+                self.sent_at.clear(); // the setup's values replace what was set before
                 self.tx(&p::load_setup(id, n));
                 self.after_setup_change(Duration::from_millis(600));
             }
@@ -656,6 +694,8 @@ impl Engine {
                 self.at(Duration::from_millis(600), Timer::Readback);
             }
             Command::LoadFactory => {
+                self.flush();
+                self.sent_at.clear();
                 self.tx(&p::load_factory(id));
                 self.after_setup_change(Duration::from_millis(800));
             }
@@ -726,6 +766,7 @@ impl Engine {
         }
         self.at(Duration::from_millis(30), Timer::Send(flags));
         self.at(Duration::from_millis(430), Timer::PresetReq(n));
+        self.at(STORE_GAP, Timer::StoreNext);
     }
 
     fn flush(&mut self) {
@@ -836,6 +877,19 @@ mod tests {
         assert_eq!(s.presets[11].name, "Test EQ");
         drop(s);
 
+        // three stores at once (an import): each slot holds its own data after the read-backs
+        for n in [14u8, 15, 16] {
+            let l: BTreeMap<u8, i32> = [(4, n as i32), (5, 100 * n as i32)].into();
+            tx.send(In::Cmd(Command::StorePreset { n, name: Some(format!("Import {n}")), l, r: BTreeMap::new(), dual: false })).unwrap();
+        }
+        std::thread::sleep(STORE_GAP * 3 + Duration::from_millis(800));
+        let s = seen.lock().unwrap();
+        for n in [14usize, 15, 16] {
+            let e = &s.presets[n - 1];
+            assert_eq!((e.name.as_str(), e.l.get(&4), e.l.get(&5)), (format!("Import {n}").as_str(), Some(&(n as i32)), Some(&(100 * n as i32))), "slot {n}");
+        }
+        drop(s);
+
         // rename a setup
         tx.send(In::Cmd(Command::RenameSetup(4, "Late".into()))).unwrap();
         until(&seen, "setup name", |s| s.setups[3] == "Late");
@@ -871,5 +925,103 @@ mod tests {
         e.on_params(vec![Param { addr: p::PRESET_ADDR_L, idx: p::PRESET_FLAG_IDX, value: ((5 - 1) << 4) | 0xf }]);
         assert_eq!(e.presets[4].empty, Some(true));
         assert!(e.presets[4].l.is_empty());
+    }
+
+    /// xorshift64
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    #[test]
+    fn random_input_does_not_panic() {
+        let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut e = Engine::new(Box::new(Null), Box::new(|_| {}));
+        e.on_link(LinkEvent::Open { port: "test".into(), hint: None });
+        for round in 0..200_000 {
+            let len = r.below(40) as usize;
+            let mut body: Vec<u8> = (0..len).map(|_| r.below(0x80) as u8).collect();
+            let buf = if round % 5 == 4 {
+                // raw bytes, any value
+                body.iter_mut().for_each(|b| *b = r.below(0x100) as u8);
+                body
+            } else {
+                let id = [0x71, 0x72, 0x73, 0x70][r.below(4) as usize];
+                p::frame(id, r.below(9) as u8, &body)
+            };
+            e.on_link(LinkEvent::Data(buf));
+            if round % 1000 == 999 {
+                e.on_link(LinkEvent::Lost);
+            }
+        }
+    }
+
+    struct Rec(Arc<Mutex<Vec<Vec<u8>>>>);
+    impl Transport for Rec {
+        fn write(&self, buf: &[u8]) -> bool {
+            self.0.lock().unwrap().push(buf.to_vec());
+            true
+        }
+    }
+
+    #[test]
+    fn preset_stores_do_not_overlap() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut e = Engine::new(Box::new(Rec(sent.clone())), Box::new(|_| {}));
+        e.connected = true;
+        e.answering = true;
+        e.id = Some(0x72);
+        for n in [3u8, 4, 5] {
+            let l: BTreeMap<u8, i32> = [(4, n as i32)].into();
+            e.on_command(Command::StorePreset { n, name: Some(format!("P{n}")), l, r: BTreeMap::new(), dual: false });
+        }
+        e.on_command(Command::RenamePreset(3, "Again".into()));
+        let end = Instant::now() + STORE_GAP * 4 + Duration::from_millis(200);
+        while Instant::now() < end {
+            e.run_due();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // per store: band 1 gain (13.4) carries the slot number, then the flags word (13.2) for
+        // that slot, before any data of the next store
+        let mut order = Vec::new();
+        for m in sent.lock().unwrap().iter() {
+            let Some(parsed) = p::parse(m) else { continue };
+            if let Msg::Params(list) = parsed.msg {
+                for q in list.iter().filter(|q| q.addr == p::PRESET_ADDR_L) {
+                    if q.idx == 4 {
+                        order.push(format!("data {}", q.value));
+                    } else if q.idx == p::PRESET_STORE_IDX {
+                        order.push(format!("store {}", p::decode_preset_flag(q.value).n));
+                    }
+                }
+            }
+        }
+        assert_eq!(order, ["data 3", "store 3", "data 4", "store 4", "data 5", "store 5", "data 3", "store 3"]);
+        assert_eq!(e.presets[2].name, "Again");
+        assert!(e.store_queue.is_empty());
+    }
+
+    #[test]
+    fn name_of_a_slot_filled_by_another_remote() {
+        let mut e = Engine::new(Box::new(Null), Box::new(|_| {}));
+        e.id = Some(0x72);
+        e.presets[6].empty = Some(true);
+        e.on_sysex(&p::name_eq_preset(0x72, 7, "Other"));
+        assert_eq!(e.presets[6].name, "");
+        e.on_params(vec![Param { addr: p::PRESET_ADDR_L, idx: p::PRESET_FLAG_IDX, value: p::encode_preset_flag(7, false) }]);
+        assert_eq!(e.presets[6].name, "Other");
+        // still empty: the placeholder name is dropped
+        e.presets[7].empty = Some(true);
+        e.on_sysex(&p::name_eq_preset(0x72, 8, "EQ Preset 8"));
+        e.on_params(vec![Param { addr: p::PRESET_ADDR_L, idx: p::PRESET_FLAG_IDX, value: (7 << 4) | 0xf }]);
+        assert_eq!(e.presets[7].name, "");
     }
 }

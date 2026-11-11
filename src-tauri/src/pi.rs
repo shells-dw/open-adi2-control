@@ -18,7 +18,7 @@ use crate::device::In;
 use crate::model::{Command, DeviceInfo, Origin, Preset, Problem, Update};
 use crate::protocol;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
@@ -27,6 +27,38 @@ use std::time::{Duration, Instant};
 use tungstenite::{Message, WebSocket};
 
 const RETRY: Duration = Duration::from_secs(3);
+/// how long a value this app sent counts as its own when the bridge reports it
+const ECHO: Duration = Duration::from_secs(1);
+
+/// The bridge reports every change to all its clients, also to the one that made it. A report
+/// of a value this app sent and has replaced since is that echo, not a change on the unit.
+#[derive(Default)]
+struct Echo {
+    sent: HashMap<String, Vec<(i32, Instant)>>,
+}
+
+impl Echo {
+    fn note(&mut self, items: &[(String, i32)], now: Instant) {
+        for (k, v) in items {
+            let list = self.sent.entry(k.clone()).or_default();
+            list.retain(|(_, t)| now.duration_since(*t) < ECHO);
+            list.push((*v, now));
+        }
+    }
+
+    /// The reported values without echoes of replaced sets.
+    fn filter(&mut self, mut params: Vec<(String, i32)>, now: Instant) -> Vec<(String, i32)> {
+        self.sent.retain(|_, list| {
+            list.retain(|(_, t)| now.duration_since(*t) < ECHO);
+            !list.is_empty()
+        });
+        params.retain(|(k, v)| match self.sent.get(k) {
+            Some(list) => list.last().is_some_and(|(last, _)| last == v) || !list.iter().any(|(x, _)| x == v),
+            None => true,
+        });
+        params
+    }
+}
 
 /// "host", "host:port", "http://host:port/…" → (host, port)
 pub fn parse_address(addr: &str) -> Option<(String, u16)> {
@@ -69,7 +101,8 @@ fn connect(host: &str, port: u16, key: &str) -> Result<WebSocket<TcpStream>, End
         match TcpStream::connect_timeout(&a, Duration::from_secs(3)) {
             Ok(stream) => {
                 stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-                let host_hdr = if a.is_ipv6() { format!("[{host}]") } else { host.to_string() };
+                // an IPv6 literal goes in brackets; a name stays as it is, whatever it resolved to
+                let host_hdr = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
                 let url = format!("ws://{host_hdr}:{port}/ws");
                 let mut req = url.into_client_request().map_err(|e| Ended::Lost(e.to_string()))?;
                 if !key.is_empty() {
@@ -209,6 +242,8 @@ pub fn run(address: String, key: String, hub_rx: Receiver<In>, out: Box<dyn Fn(U
         .name("adi2-pi-cmds".into())
         .spawn(move || {
             let mut pipe_w = pipe_w;
+            // a full pipe already wakes the session; the write must not wait for it to be read
+            pipe_w.set_nonblocking(true).ok();
             for m in hub_rx.iter() {
                 let stop = matches!(m, In::Stop);
                 if ctx.send(m).is_err() {
@@ -292,6 +327,7 @@ fn session(mut ws: WebSocket<TcpStream>, label: &str, rx: &Receiver<In>, pipe_r:
         let mut auth_err = false;
         let mut read_only = false;
         let mut device = DeviceInfo::default();
+        let mut echo = Echo::default();
         // the first messages can come with the handshake response and sit in the reader's buffer
         let mut first = true;
         let result = 'session: loop {
@@ -310,6 +346,9 @@ fn session(mut ws: WebSocket<TcpStream>, label: &str, rx: &Receiver<In>, pipe_r:
                 while let Ok(m) = rx.try_recv() {
                     match m {
                         In::Cmd(c) => {
+                            if let Command::Set(items) = &c {
+                                echo.note(items, Instant::now());
+                            }
                             if let Err(e) = ws.send(Message::text(command_json(c).to_string())) {
                                 break 'session Ended::Lost(format!("send failed: {e}"));
                             }
@@ -366,7 +405,12 @@ fn session(mut ws: WebSocket<TcpStream>, label: &str, rx: &Receiver<In>, pipe_r:
                                     out(Update::Status(s));
                                 }
                             }
-                            "p" => out(Update::Params(to_params(&m["p"]), Origin::Device)),
+                            "p" => {
+                                let list = echo.filter(to_params(&m["p"]), Instant::now());
+                                if !list.is_empty() {
+                                    out(Update::Params(list, Origin::Device));
+                                }
+                            }
                             "setups" => {
                                 if let Some(s) = setups(&m["setups"]) {
                                     out(Update::Setups(s));
@@ -486,6 +530,25 @@ mod live_tests {
     use super::*;
     use crate::model::Update;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn echoes_of_replaced_sets_are_dropped() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let p = |k: &str, v: i32| vec![(k.to_string(), v)];
+        let mut e = Echo::default();
+        e.note(&p("3.12", -300), t);
+        e.note(&p("3.12", -295), t + ms(20));
+        // echo of the first set, then of the second
+        assert!(e.filter(p("3.12", -300), t + ms(40)).is_empty());
+        assert_eq!(e.filter(p("3.12", -295), t + ms(60)), p("3.12", -295));
+        // a value this app never sent, and other keys, pass
+        assert_eq!(e.filter(p("3.12", -400), t + ms(80)), p("3.12", -400));
+        assert_eq!(e.filter(p("6.12", -300), t + ms(80)), p("6.12", -300));
+        // after the window the same value is a change on the unit
+        assert_eq!(e.filter(p("3.12", -300), t + ms(1100)), p("3.12", -300));
+        assert!(e.sent.is_empty());
+    }
 
     /// Needs the stand-in bridge: `node fake-bridge.js 8098 s3cret`.
     #[test]

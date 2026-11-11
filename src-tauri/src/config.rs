@@ -224,7 +224,15 @@ impl Config {
             Err(_) => Config::default(),
         };
         c.migrate();
+        c.clamp();
         c
+    }
+
+    /// Values a hand-edited file may hold out of range.
+    fn clamp(&mut self) {
+        let in_range = |v: f64, lo: f64, hi: f64, default: f64| if v.is_finite() { v.clamp(lo, hi) } else { default };
+        self.volume.step = in_range(self.volume.step, 0.5, 6.0, 1.0);
+        self.volume.rise = in_range(self.volume.rise, 0.0, 100.0, 0.0);
     }
 
     /// Settings written by versions before 0.2.0.
@@ -261,14 +269,25 @@ impl Config {
     pub fn save(&self) {
         let dir = config_dir();
         let _ = std::fs::create_dir_all(&dir);
+        // one writer at a time: the temporary file has one name
+        static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = dir.join("config.json.tmp");
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            if std::fs::write(&tmp, s + "\n").is_ok() {
-                // holds the ADI-2-Pi access key
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-                let _ = std::fs::rename(&tmp, file());
-            }
+        let Ok(text) = serde_json::to_string_pretty(self) else { return };
+        // holds the ADI-2-Pi access key: readable by the user only, from the start
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let _ = std::fs::remove_file(&tmp);
+        let written = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).and_then(|mut f| {
+            f.write_all(text.as_bytes())?;
+            f.write_all(b"\n")?;
+            f.sync_all()
+        });
+        if written.is_ok() {
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::rename(&tmp, file());
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 
@@ -278,8 +297,7 @@ impl Config {
         merge(&mut cur, patch);
         let mut c: Config = serde_json::from_value(cur).map_err(|e| e.to_string())?;
         c.migrate();
-        c.volume.step = c.volume.step.clamp(0.5, 6.0);
-        c.volume.rise = c.volume.rise.clamp(0.0, 100.0);
+        c.clamp();
         for p in &mut c.volume.profiles {
             p.name = p.name.trim().chars().take(24).collect();
             if p.name.is_empty() {
